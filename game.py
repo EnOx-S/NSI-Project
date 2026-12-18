@@ -12,6 +12,33 @@ WALK_SPEED = 180
 RUN_SPEED = 360
 GRAVITY = 1400
 JUMP_SPEED = 450
+SMOKE_FRAME_SIZE = (64, 64)
+SMOKE_FRAME_DURATION = 0.06
+
+
+class SmokeParticle(arcade.Sprite):
+    def __init__(self, frames, velocity_x, velocity_y):
+        super().__init__(frames[0], scale=2)
+        self.frames = frames
+        for frame in frames[1:]:
+            self.append_texture(frame)
+        self.velocity_x = velocity_x
+        self.velocity_y = velocity_y
+        self.elapsed_time = 0
+
+    def update(self, delta_time):
+        self.elapsed_time += delta_time
+        if self.elapsed_time >= len(self.frames) * SMOKE_FRAME_DURATION:
+            self.remove_from_sprite_lists()
+            return
+
+        frame_index = int(self.elapsed_time / SMOKE_FRAME_DURATION)
+        self.set_texture(frame_index)
+        self.center_x += self.velocity_x * delta_time
+        self.center_y += self.velocity_y * delta_time
+        self.alpha = int(
+            255 * (1 - self.elapsed_time / (len(self.frames) * SMOKE_FRAME_DURATION))
+        )
 
 
 class GameView(arcade.Window):
@@ -27,6 +54,10 @@ class GameView(arcade.Window):
         arcade.resources.add_resource_handle(
             "player",
             (Path(__file__).parent / "assets" / "sprites" / "player").resolve(),
+        )
+        arcade.resources.add_resource_handle(
+            "particles",
+            (Path(__file__).parent / "assets" / "sprites" / "particles").resolve(),
         )
         self.animation_frames = {
             "idle": arcade.load_spritesheet(":player:Idle.png").get_texture_grid(
@@ -44,6 +75,9 @@ class GameView(arcade.Window):
             "attack_2": arcade.load_spritesheet(
                 ":player:Attack_2.png"
             ).get_texture_grid(size=PLAYER_FRAME_SIZE, columns=4, count=4),
+            "attack_3": arcade.load_spritesheet(
+                ":player:Attack_3.png"
+            ).get_texture_grid(size=PLAYER_FRAME_SIZE, columns=3, count=3),
             "shield": arcade.load_spritesheet(
                 ":player:Shield.png"
             ).get_texture_grid(size=PLAYER_FRAME_SIZE, columns=2, count=2),
@@ -51,7 +85,13 @@ class GameView(arcade.Window):
                 size=PLAYER_FRAME_SIZE, columns=12, count=12
             ),
         }
-
+        self.smoke_frames = [
+            arcade.load_spritesheet(f":particles:smoke_3A-{index}.png").get_texture_grid(
+                size=SMOKE_FRAME_SIZE, columns=6, count=6
+            )
+            for index in range(1, 10)
+        ]
+        self.smoke_sprites = arcade.SpriteList()
         self.player_sprite = arcade.Sprite(self.animation_frames["idle"][0])
         self.animation_texture_indices = {}
         next_texture_index = 1
@@ -75,6 +115,7 @@ class GameView(arcade.Window):
         self.is_attacking = False
         self.current_attack = None
         self.attack_time = 0
+        self.attack_direction = 1
         self.vertical_velocity = 0
         self.is_on_ground = True
 
@@ -83,17 +124,20 @@ class GameView(arcade.Window):
     def setup(self):
         """Set up the game here. Call this function to restart the game."""
         self.pressed_keys.clear()
+        self.smoke_sprites.clear()
         self.player_sprite.center_y = GROUND_HEIGHT + self.player_sprite.height / 2
         self.vertical_velocity = 0
         self.is_on_ground = True
         self.is_attacking = False
         self.current_attack = None
         self.attack_time = 0
+        self.attack_direction = 1
 
     def on_key_press(self, key, modifiers):
         attack_by_key = {
             arcade.key.E: "attack_1",
             arcade.key.R: "attack_2",
+            arcade.key.C: "attack_3",
         }
         if (
             key in attack_by_key
@@ -104,6 +148,7 @@ class GameView(arcade.Window):
             self.is_attacking = True
             self.current_attack = attack_by_key[key]
             self.attack_time = 0
+            self.attack_direction = 1 if self.facing_right else -1
         if (
             key == arcade.key.SPACE
             and self.is_on_ground
@@ -118,6 +163,9 @@ class GameView(arcade.Window):
         self.pressed_keys.discard(key)
 
     def on_update(self, delta_time):
+        for particle in tuple(self.smoke_sprites):
+            particle.update(delta_time)
+
         dx = 0
         is_shielding = arcade.key.F in self.pressed_keys and not self.is_attacking
         if not self.is_attacking and not is_shielding:
@@ -127,7 +175,10 @@ class GameView(arcade.Window):
         is_moving = dx != 0
 
         if dx:
-            self.facing_right = dx > 0
+            facing_right = dx > 0
+            if facing_right != self.facing_right and self.is_on_ground:
+                self._spawn_smoke(dx)
+            self.facing_right = facing_right
 
         if is_moving:
             speed = (
@@ -137,6 +188,15 @@ class GameView(arcade.Window):
                 else WALK_SPEED
             )
             self.player_sprite.center_x += dx * speed * delta_time
+
+        if self.is_attacking and self.current_attack == "attack_3":
+            attack_duration = len(self.animation_frames["attack_3"]) * 0.1
+            active_time = min(
+                delta_time, max(0, attack_duration - self.attack_time)
+            )
+            self.player_sprite.center_x += (
+                self.attack_direction * RUN_SPEED * active_time
+            )
 
         half_width = self.player_sprite.width / 2
         half_height = self.player_sprite.height / 2
@@ -182,7 +242,7 @@ class GameView(arcade.Window):
             self.animation_time = 0
 
         self.animation_time += delta_time
-        if animation in ("attack_1", "attack_2"):
+        if animation in ("attack_1", "attack_2", "attack_3"):
             last_frame = len(self.animation_frames[animation]) - 1
             frame_index = min(int(self.attack_time / 0.1), last_frame)
         elif animation == "jump":
@@ -202,6 +262,30 @@ class GameView(arcade.Window):
             self.animation_texture_indices[animation][self.facing_right][frame_index]
         )
 
+    def _spawn_smoke(self, movement_direction):
+        for index in (3, 5):
+            frames = self.smoke_frames[index]
+            if movement_direction > 0:
+                frames = [frame.flip_left_right() for frame in frames]
+
+            particle = SmokeParticle(
+                frames,
+                velocity_x=-movement_direction * 75,
+                velocity_y=18 + (index % 3 - 1) * 12,
+            )
+            particle.center_x = (
+                self.player_sprite.center_x
+                - movement_direction * 22
+                + (index % 3 - 1) * 7
+            )
+            particle.center_y = (
+                self.player_sprite.center_y
+                - self.player_sprite.height / 2
+                + 20
+                + (index // 3 - 1) * 8
+            )
+            self.smoke_sprites.append(particle)
+
     def on_draw(self):
         """Render the screen."""
 
@@ -216,6 +300,7 @@ class GameView(arcade.Window):
         )
 
         # Draw our sprites
+        self.smoke_sprites.draw()
         arcade.draw_sprite(self.player_sprite)
 
 
